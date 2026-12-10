@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(grep -n \"generateAiRender\" -A 80 app/Domains/Project/Controllers/ProjectCaptureController.php | head -120)"
+    ]
+  }
+}

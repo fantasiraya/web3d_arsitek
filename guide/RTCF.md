@@ -99,7 +99,8 @@ Sajikan output secara terstruktur dalam format Markdown:
    **G. File Upload & Draco Queue**
    - Upload `.glb`/`.gltf` → `UploadProjectFileAction` → simpan ke `storage/app/public/projects/{uuid}/` → insert `project_versions` → dispatch `DracoCompressionJob` ke queue (database driver).
    - `DracoCompressionJob`: jalankan `gltf-pipeline` Node.js subprocess → update `project_versions.is_draco_compressed = true`.
-   - Queue worker: `php artisan queue:work`.
+   - Queue worker: `php artisan queue:work --tries=3 --timeout=260`. `composer dev` juga menjalankan listener queue; `$tries`/`$timeout` milik job tetap dipakai.
+   - `GenerateAiRenderJob` (render AI Booklet): status/progress disimpan di `project_captures` (`render_status`, `render_progress`) dan di-polling frontend tiap 2 detik. Job retry otomatis hingga 3 kali dengan backoff 15s/60s; `DB_QUEUE_RETRY_AFTER` (300s) harus lebih besar dari timeout job (240s).
 
    **H. Storage (Local Disk)**
    - Semua file disimpan di `storage/app/public/` (symlink ke `public/storage/` via `php artisan storage:link`).

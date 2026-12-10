@@ -1,39 +1,47 @@
 <?php
 
+use App\Domains\Chat\Controllers\ChatController;
 use App\Domains\Comment\Controllers\CommentController;
 use App\Domains\Comment\Controllers\PinCommentController;
-use App\Domains\Chat\Controllers\ChatController;
+use App\Domains\Drawing\Controllers\BookletController;
+use App\Domains\Drawing\Controllers\DrawingElementController;
+use App\Domains\Drawing\Controllers\DrawingSheetController;
 use App\Domains\Project\Controllers\CameraPresetController;
 use App\Domains\Project\Controllers\ProjectCaptureController;
+use App\Domains\Project\Models\Project;
 use App\Domains\Rab\Controllers\RabDocumentController;
 use App\Domains\Rab\Controllers\RabItemController;
 use App\Domains\Rab\Controllers\RabMappingController;
-use App\Domains\Drawing\Controllers\DrawingSheetController;
-use App\Domains\Drawing\Controllers\DrawingElementController;
-use App\Domains\Rab\Controllers\RabPriceItemController;
 use App\Domains\Rab\Controllers\RabPriceItemComponentController;
+use App\Domains\Rab\Controllers\RabPriceItemController;
 use App\Domains\Rab\Controllers\RabTemplateController;
+use App\Domains\Rab\Models\RabDocument;
 use App\Http\Controllers\Auth\GoogleAuthController;
-use App\Http\Controllers\UserSearchController;
-use App\Http\Controllers\ProjectsPageController;
-use App\Http\Controllers\TeamsPageController;
 use App\Http\Controllers\BillingController;
-use App\Http\Controllers\PlansController;
 use App\Http\Controllers\CheckoutController;
 use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\IndonesiaRegionController;
+use App\Http\Controllers\PlansController;
 use App\Http\Controllers\Project\ProjectController;
 use App\Http\Controllers\Project\ViewerController;
+use App\Http\Controllers\ProjectsPageController;
+use App\Http\Controllers\TeamsPageController;
+use App\Http\Controllers\UserSearchController;
 use App\Http\Controllers\VisionStudioController;
+use App\Http\Controllers\WelcomeController;
+use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
+use Inertia\Inertia;
 
-Route::get('/', \App\Http\Controllers\WelcomeController::class)->name('home');
+Route::get('/', WelcomeController::class)->name('home');
 Route::inertia('/showcase', 'ShowcaseDemo')->name('showcase');
 
 // ── Wilayah Indonesia (publik, cached 24h) ────────────────────────────────────
-Route::get('/region/provinces', [\App\Http\Controllers\IndonesiaRegionController::class, 'provinces']);
-Route::get('/region/cities',    [\App\Http\Controllers\IndonesiaRegionController::class, 'cities']);
-Route::get('/region/districts', [\App\Http\Controllers\IndonesiaRegionController::class, 'districts']);
-Route::get('/region/villages',  [\App\Http\Controllers\IndonesiaRegionController::class, 'villages']);
+Route::get('/region/provinces', [IndonesiaRegionController::class, 'provinces']);
+Route::get('/region/cities', [IndonesiaRegionController::class, 'cities']);
+Route::get('/region/districts', [IndonesiaRegionController::class, 'districts']);
+Route::get('/region/villages', [IndonesiaRegionController::class, 'villages']);
 
 Route::middleware(['auth', 'verified'])->group(function () {
     Route::get('/dashboard', [DashboardController::class, 'index'])->name('dashboard');
@@ -100,6 +108,8 @@ Route::middleware(['auth', 'project.access'])->group(function () {
     Route::post('/projects/{project}/captures/generate-prompt', [ProjectCaptureController::class, 'generatePrompt'])->name('projects.captures.generate-prompt');
     Route::post('/projects/{project}/captures/{capture}/ai-render', [ProjectCaptureController::class, 'uploadAiRender'])->name('projects.captures.ai-render.upload');
     Route::post('/projects/{project}/captures/{capture}/generate-ai', [ProjectCaptureController::class, 'generateAiRender'])->name('projects.captures.ai-render.generate');
+    Route::get('/projects/{project}/captures/render-status', [ProjectCaptureController::class, 'renderStatus'])->name('projects.captures.render-status');
+    Route::post('/projects/{project}/captures/cancel-ai-render', [ProjectCaptureController::class, 'cancelAiRender'])->name('projects.captures.cancel-ai-render');
     Route::delete('/projects/{project}/captures/{capture}/ai-render', [ProjectCaptureController::class, 'deleteAiRender'])->name('projects.captures.ai-render.delete');
     Route::post('/projects/{project}/captures/{capture}/image', [ProjectCaptureController::class, 'replaceImage'])->name('projects.captures.image.replace');
     Route::post('/projects/{project}/captures/{capture}/key-plan-image', [ProjectCaptureController::class, 'uploadKeyPlanImage'])->name('projects.captures.key-plan-image.upload');
@@ -151,19 +161,18 @@ Route::middleware(['auth', 'verified', 'rab.access'])->group(function () {
     Route::patch('/projects/{project}/rab/{rab}/visibility', [RabDocumentController::class, 'toggleVisibility'])->name('rab.visibility');
 
     // Import Quantity Take-off (Fase B) — 3 step
-    Route::post('/projects/{project}/rab/{rab}/import/preview',  [RabDocumentController::class, 'previewImport'])->name('rab.import.preview');
-    Route::post('/projects/{project}/rab/{rab}/import/dry-run',  [RabDocumentController::class, 'dryRunImport'])->name('rab.import.dry-run');
-    Route::post('/projects/{project}/rab/{rab}/import',          [RabDocumentController::class, 'import'])->name('rab.import');
-    Route::get('/projects/{project}/rab/{rab}/import',           fn (\Illuminate\Http\Request $req, $project, $rab) =>
-        \Inertia\Inertia::render('Rab/Import', [
-            'project'  => \App\Domains\Project\Models\Project::findOrFail($project)->only('id', 'title', 'slug'),
-            'document' => \App\Domains\Rab\Models\RabDocument::findOrFail($rab),
-        ])
+    Route::post('/projects/{project}/rab/{rab}/import/preview', [RabDocumentController::class, 'previewImport'])->name('rab.import.preview');
+    Route::post('/projects/{project}/rab/{rab}/import/dry-run', [RabDocumentController::class, 'dryRunImport'])->name('rab.import.dry-run');
+    Route::post('/projects/{project}/rab/{rab}/import', [RabDocumentController::class, 'import'])->name('rab.import');
+    Route::get('/projects/{project}/rab/{rab}/import', fn (Request $req, $project, $rab) => Inertia::render('Rab/Import', [
+        'project' => Project::findOrFail($project)->only('id', 'title', 'slug'),
+        'document' => RabDocument::findOrFail($rab),
+    ])
     )->name('rab.import.page');
 
     // Estimasi dari .glb (Fase C)
     Route::get('/projects/{project}/rab/{rab}/glb-estimator', [RabDocumentController::class, 'glbEstimatorPage'])->name('rab.glb-estimator');
-    Route::post('/projects/{project}/rab/{rab}/from-glb',     [RabDocumentController::class, 'fromGlb'])->name('rab.from-glb');
+    Route::post('/projects/{project}/rab/{rab}/from-glb', [RabDocumentController::class, 'fromGlb'])->name('rab.from-glb');
 
     // Export RAB ke Excel
     Route::get('/projects/{project}/rab/{rab}/export', [RabDocumentController::class, 'export'])->name('rab.export');
@@ -187,7 +196,7 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::delete('/drawings/{sheet}/image', [DrawingSheetController::class, 'deleteImage'])->name('drawings.image.delete');
     Route::get('/drawings/{sheet}/export-dxf', [DrawingSheetController::class, 'exportDxf'])->name('drawings.export-dxf');
     Route::match(['get', 'post'], '/drawings/{sheet}/export-svg', [DrawingSheetController::class, 'exportSvg'])->name('drawings.export-svg');
-    Route::get('/projects/{project}/booklet', [\App\Domains\Drawing\Controllers\BookletController::class, 'show'])->name('projects.booklet');
+    Route::get('/projects/{project}/booklet', [BookletController::class, 'show'])->name('projects.booklet');
 
     // ── Gambar Kerja & Potong (Shop Drawing & Cutting List) ──
     Route::get('/shop-drawings', [DrawingSheetController::class, 'shopIndex'])->name('shop-drawings.index');
@@ -214,7 +223,7 @@ Route::middleware('guest')->group(function () {
 // Midtrans webhook — tidak butuh auth/CSRF
 Route::post('/checkout/midtrans/notification', [CheckoutController::class, 'notification'])
     ->name('checkout.notification')
-    ->withoutMiddleware([\Illuminate\Foundation\Http\Middleware\VerifyCsrfToken::class]);
+    ->withoutMiddleware([VerifyCsrfToken::class]);
 // Payment callback dari Snap onSuccess (client-side)
 Route::middleware(['auth'])->post('/checkout/payment-callback', [CheckoutController::class, 'paymentCallback'])
     ->name('checkout.payment-callback');

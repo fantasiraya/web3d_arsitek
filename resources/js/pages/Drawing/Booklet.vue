@@ -70,6 +70,13 @@ interface ProjectCapture {
     prompt?: string;
     description?: string;
     sort_order: number;
+    render_status?: 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled' | null;
+    render_progress?: number;
+    render_error?: string | null;
+    render_attempts?: number;
+    render_started_at?: string | null;
+    render_finished_at?: string | null;
+    updated_at?: string;
 }
 
 interface DrawingElement {
@@ -685,7 +692,7 @@ async function loadDepthMapPreview(imgUrl: string) {
 
 function openAiGenerateModal(capture: ProjectCapture) {
     activeGenerateCapture.value = capture;
-    aiGenerationError.value = null;
+    aiGenerationError.value = capture.render_status === 'failed' ? (capture.render_error || null) : null;
     selectedMood.value = 'natural bright daylight';
     selectedAspectRatio.value = '16:9';
 
@@ -740,64 +747,101 @@ function downloadDepthMapFromModal() {
     document.body.removeChild(a);
 }
 
+function isRenderInFlight(capture: ProjectCapture): boolean {
+    return capture.render_status === 'queued' || capture.render_status === 'processing';
+}
+
+function isRenderActive(capture: ProjectCapture): boolean {
+    return isRenderInFlight(capture) || isGeneratingAiRender.value === capture.id;
+}
+
+function renderQueuedTooLong(capture: ProjectCapture): boolean {
+    if (capture.render_status !== 'queued' || !capture.updated_at) return false;
+    return Date.now() - new Date(capture.updated_at).getTime() > 60_000;
+}
+
+type RenderOptions = { prompt?: string; mood: string; aspect_ratio: string };
+
+async function submitAiRender(capture: ProjectCapture, options: RenderOptions): Promise<{ ok: boolean; message?: string }> {
+    const formData = new FormData();
+    if (options.prompt) formData.append('prompt', options.prompt);
+    formData.append('mood', options.mood);
+    formData.append('aspect_ratio', options.aspect_ratio);
+
+    // 1. Ambil file gambar 3D (RGB) aktif dan kirimkan sebagai file referensi nyata
+    try {
+        const imgRes = await fetch(capture.url);
+        if (imgRes.ok) {
+            const blob = await imgRes.blob();
+            formData.append('image', blob, `ref_${capture.room_name || '3d'}.jpg`);
+        }
+    } catch (fetchErr) {
+        console.warn('Gagal fetch blob gambar, backend akan membaca file_path dari storage:', fetchErr);
+    }
+
+    // 2. Buat dan kirim file Depth Map (ControlNet) agar geometri 100% presisi
+    try {
+        const depthBlob = await createDepthMapBlob(capture.url);
+        if (depthBlob) {
+            formData.append('depth_map', depthBlob, `depth_${capture.room_name || '3d'}.png`);
+        }
+    } catch (depthErr) {
+        console.warn('Gagal buat depth map blob, backend akan meng-generate otomatis:', depthErr);
+    }
+
+    const res = await fetch(`/projects/${props.project.id}/captures/${capture.id}/generate-ai`, {
+        method: 'POST',
+        headers: {
+            'X-CSRF-TOKEN': (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content ?? '',
+            'X-Requested-With': 'XMLHttpRequest',
+            Accept: 'application/json',
+        },
+        body: formData,
+    });
+
+    const data = await res.json().catch(() => ({}));
+
+    // 409 = render ini sudah ada di antrean; perlakukan sebagai sukses.
+    if (res.status === 409) {
+        startRenderPolling();
+        return { ok: true, message: data.message };
+    }
+
+    if (!res.ok) {
+        return { ok: false, message: data.message || 'Gagal memasukkan render AI ke antrean.' };
+    }
+
+    const idx = props.captures.findIndex(c => c.id === capture.id);
+    if (idx !== -1 && data.data) {
+        Object.assign(props.captures[idx], data.data);
+    }
+
+    startRenderPolling();
+    return { ok: true };
+}
+
 async function handleExecuteAiGenerate() {
     if (!activeGenerateCapture.value) return;
 
     const capture = activeGenerateCapture.value;
-    const captureId = capture.id;
-    isGeneratingAiRender.value = captureId;
+    isGeneratingAiRender.value = capture.id;
     aiGenerationError.value = null;
 
     try {
-        const formData = new FormData();
-        formData.append('prompt', aiPromptText.value);
-        formData.append('mood', selectedMood.value);
-        formData.append('aspect_ratio', selectedAspectRatio.value);
-
-        // 1. Ambil file gambar 3D (RGB) aktif dan kirimkan sebagai file referensi nyata
-        try {
-            const imgRes = await fetch(capture.url);
-            if (imgRes.ok) {
-                const blob = await imgRes.blob();
-                formData.append('image', blob, `ref_${capture.room_name || '3d'}.jpg`);
-            }
-        } catch (fetchErr) {
-            console.warn('Gagal fetch blob gambar, backend akan membaca file_path dari storage:', fetchErr);
-        }
-
-        // 2. Buat dan kirim file Depth Map (ControlNet) agar geometri 100% presisi
-        try {
-            const depthBlob = await createDepthMapBlob(capture.url);
-            if (depthBlob) {
-                formData.append('depth_map', depthBlob, `depth_${capture.room_name || '3d'}.png`);
-            }
-        } catch (depthErr) {
-            console.warn('Gagal buat depth map blob, backend akan meng-generate otomatis:', depthErr);
-        }
-
-        const res = await fetch(`/projects/${props.project.id}/captures/${captureId}/generate-ai`, {
-            method: 'POST',
-            headers: {
-                'X-CSRF-TOKEN': (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content ?? '',
-                'X-Requested-With': 'XMLHttpRequest',
-                Accept: 'application/json',
-            },
-            body: formData,
+        const result = await submitAiRender(capture, {
+            prompt: aiPromptText.value,
+            mood: selectedMood.value,
+            aspect_ratio: selectedAspectRatio.value,
         });
 
-        const data = await res.json();
-
-        if (res.ok) {
-            const idx = props.captures.findIndex(c => c.id === captureId);
-            if (idx !== -1) {
-                props.captures[idx] = data.data;
-            }
-            // Otomatis aktifkan view preferensi AI agar gambar langsung berubah
-            preferAiRender.value = true;
-            isAiModalOpen.value = false;
-        } else {
-            aiGenerationError.value = data.message || 'Gagal membuat render AI.';
+        if (!result.ok) {
+            aiGenerationError.value = result.message || 'Gagal membuat render AI.';
+            return;
         }
+
+        // Render berjalan di queue; modal ditutup dan progress tampil pada tile.
+        preferAiRender.value = true;
+        isAiModalOpen.value = false;
     } catch (err: any) {
         console.error(err);
         aiGenerationError.value = err.message || 'Terjadi kesalahan saat memproses permintaan render AI.';
@@ -807,9 +851,192 @@ async function handleExecuteAiGenerate() {
 }
 
 // State dan Handler Batch Render Seluruh Section / Ruangan
-const isBatchRendering = ref(false);
-const batchProgress = ref({ current: 0, total: 0, currentName: '' });
-const abortBatchFlag = ref(false);
+type BatchRenderState = {
+    ids: string[];
+    total: number;
+    completed: number;
+    failed: number;
+    done: boolean;
+};
+
+const batchRender = ref<BatchRenderState | null>(null);
+const renderPollTimer = ref<number | null>(null);
+const pollBusy = ref(false);
+
+const isBatchRendering = computed(() => Boolean(batchRender.value && !batchRender.value.done));
+
+const batchProgress = computed(() => {
+    const batch = batchRender.value;
+    if (!batch) return { current: 0, total: 0, currentName: '' };
+
+    const captures = batch.ids
+        .map(id => props.captures.find(c => c.id === id))
+        .filter((c): c is ProjectCapture => Boolean(c));
+    const active = captures.find(c => isRenderInFlight(c));
+
+    return {
+        current: batch.completed + batch.failed,
+        total: batch.total,
+        currentName: active?.room_name || 'Menyelesaikan render...',
+    };
+});
+
+const batchPercent = computed(() => {
+    const batch = batchRender.value;
+    if (!batch || batch.total === 0) return 0;
+    return Math.round(((batch.completed + batch.failed) / batch.total) * 100);
+});
+
+function updateBatchCounts() {
+    if (!batchRender.value) return;
+
+    const captures = batchRender.value.ids
+        .map(id => props.captures.find(c => c.id === id))
+        .filter((c): c is ProjectCapture => Boolean(c));
+
+    batchRender.value.completed = captures.filter(c => c.render_status === 'completed').length;
+    batchRender.value.failed = captures.filter(
+        c => c.render_status === 'failed' || c.render_status === 'cancelled'
+    ).length;
+}
+
+function finalizeBatchRender() {
+    if (!batchRender.value || batchRender.value.done) return;
+
+    updateBatchCounts();
+    batchRender.value.done = true;
+
+    window.setTimeout(() => {
+        if (batchRender.value?.done) batchRender.value = null;
+    }, 6000);
+}
+
+function startRenderPolling() {
+    if (renderPollTimer.value !== null) return;
+
+    renderPollTimer.value = window.setInterval(() => {
+        if (!document.hidden) void pollRenderStatus();
+    }, 2000);
+
+    void pollRenderStatus();
+}
+
+function stopRenderPolling() {
+    if (renderPollTimer.value !== null) {
+        window.clearInterval(renderPollTimer.value);
+        renderPollTimer.value = null;
+    }
+}
+
+async function pollRenderStatus() {
+    if (pollBusy.value) return;
+
+    const ids = props.captures.filter(c => isRenderInFlight(c)).map(c => c.id);
+    if (ids.length === 0) {
+        stopRenderPolling();
+        finalizeBatchRender();
+        return;
+    }
+
+    pollBusy.value = true;
+
+    try {
+        const params = new URLSearchParams();
+        ids.forEach(id => params.append('ids[]', id));
+
+        const res = await fetch(
+            `/projects/${props.project.id}/captures/render-status?${params.toString()}`,
+            {
+                headers: {
+                    'X-Requested-With': 'XMLHttpRequest',
+                    Accept: 'application/json',
+                },
+            }
+        );
+
+        if (!res.ok) return;
+
+        const json = await res.json().catch(() => ({}));
+        const rows: any[] = Array.isArray(json.data) ? json.data : [];
+        let anyInFlight = false;
+
+        rows.forEach(row => {
+            const idx = props.captures.findIndex(c => c.id === row.id);
+            if (idx === -1) return;
+
+            const target = props.captures[idx];
+            const updates: Partial<ProjectCapture> = {
+                render_status: row.render_status,
+                render_progress: row.render_progress ?? 0,
+                render_error: row.render_error ?? null,
+                render_attempts: row.render_attempts ?? 0,
+                updated_at: row.updated_at ?? target.updated_at,
+            };
+
+            if (row.ai_rendered_path) {
+                updates.ai_rendered_path = row.ai_rendered_path;
+                updates.ai_rendered_url = row.ai_rendered_url ?? target.ai_rendered_url;
+            }
+
+            Object.assign(target, updates);
+
+            if (row.in_flight) anyInFlight = true;
+        });
+
+        updateBatchCounts();
+
+        if (!anyInFlight) {
+            stopRenderPolling();
+            finalizeBatchRender();
+        }
+    } catch (err) {
+        console.warn('Gagal memantau status render AI:', err);
+    } finally {
+        pollBusy.value = false;
+    }
+}
+
+async function handleCancelRender(ids: string[]) {
+    if (!ids.length) return;
+
+    try {
+        const res = await fetch(`/projects/${props.project.id}/captures/cancel-ai-render`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRF-TOKEN': (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content ?? '',
+                'X-Requested-With': 'XMLHttpRequest',
+                Accept: 'application/json',
+            },
+            body: JSON.stringify({ capture_ids: ids }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+
+        if (!res.ok) {
+            alert(data.message || 'Gagal menghentikan antrean render AI.');
+            return;
+        }
+
+        (data.cancelled || []).forEach((id: string) => {
+            const capture = props.captures.find(c => c.id === id);
+            if (capture) {
+                capture.render_status = 'cancelled';
+                capture.render_progress = 0;
+            }
+        });
+
+        updateBatchCounts();
+
+        if (!props.captures.some(c => isRenderInFlight(c))) {
+            stopRenderPolling();
+            finalizeBatchRender();
+        }
+    } catch (err) {
+        console.error('Gagal menghentikan render AI:', err);
+        alert('Gagal menghentikan antrean render AI.');
+    }
+}
 
 async function handleBatchGenerateAi() {
     if (isBatchRendering.value) return;
@@ -820,95 +1047,47 @@ async function handleBatchGenerateAi() {
         return;
     }
 
-    const unrenderedCount = targets.filter((c: any) => !c.ai_rendered_url).length;
+    const unrenderedCount = targets.filter((c: ProjectCapture) => !c.ai_rendered_url).length;
     const confirmText = unrenderedCount > 0
         ? `Mulai render visual AI untuk seluruh ${targets.length} lembar ruangan (${unrenderedCount} belum dirender)?\n\nGambar referensi 3D & Depth Map akan disertakan otomatis.`
         : `Render ulang visual AI untuk semua ${targets.length} lembar ruangan?\n\nGambar referensi 3D & Depth Map akan disertakan otomatis.`;
 
     if (!confirm(confirmText)) return;
 
-    isBatchRendering.value = true;
-    abortBatchFlag.value = false;
     preferAiRender.value = true;
+    batchRender.value = {
+        ids: targets.map(c => c.id),
+        total: targets.length,
+        completed: 0,
+        failed: 0,
+        done: false,
+    };
 
-    let successCount = 0;
-    let failCount = 0;
+    for (const capture of targets) {
+        const result = await submitAiRender(capture, {
+            prompt: capture.prompt,
+            mood: 'natural bright daylight',
+            aspect_ratio: '16:9',
+        });
 
-    for (let i = 0; i < targets.length; i++) {
-        if (abortBatchFlag.value) {
-            break;
+        if (!result.ok) {
+            const idx = props.captures.findIndex(c => c.id === capture.id);
+            if (idx !== -1) {
+                Object.assign(props.captures[idx], {
+                    render_status: 'failed',
+                    render_error: result.message || 'Gagal masuk antrean render.',
+                });
+            }
         }
 
-        const capture = targets[i];
-        batchProgress.value = {
-            current: i + 1,
-            total: targets.length,
-            currentName: capture.room_name || `Ruangan ${i + 1}`,
-        };
-        isGeneratingAiRender.value = capture.id;
-
-        try {
-            const formData = new FormData();
-            formData.append('mood', 'natural bright daylight');
-            formData.append('aspect_ratio', '16:9');
-            if (capture.prompt) {
-                formData.append('prompt', capture.prompt);
-            }
-
-            try {
-                const imgRes = await fetch(capture.url);
-                if (imgRes.ok) {
-                    const blob = await imgRes.blob();
-                    formData.append('image', blob, `ref_${capture.room_name || '3d'}.jpg`);
-                }
-            } catch (fetchErr) {
-                console.warn('Gagal fetch blob gambar:', fetchErr);
-            }
-
-            try {
-                const depthBlob = await createDepthMapBlob(capture.url);
-                if (depthBlob) {
-                    formData.append('depth_map', depthBlob, `depth_${capture.room_name || '3d'}.png`);
-                }
-            } catch (depthErr) {
-                console.warn('Gagal generate depth map untuk batch:', depthErr);
-            }
-
-            const res = await fetch(`/projects/${props.project.id}/captures/${capture.id}/generate-ai`, {
-                method: 'POST',
-                headers: {
-                    'X-CSRF-TOKEN': (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content ?? '',
-                    'X-Requested-With': 'XMLHttpRequest',
-                    Accept: 'application/json',
-                },
-                body: formData,
-            });
-
-            const data = await res.json();
-            if (res.ok && data.data) {
-                const idx = props.captures.findIndex(c => c.id === capture.id);
-                if (idx !== -1) {
-                    props.captures[idx] = data.data;
-                }
-                successCount++;
-            } else {
-                failCount++;
-            }
-        } catch (err) {
-            console.error(`Batch render gagal untuk ${capture.room_name}:`, err);
-            failCount++;
-        }
+        updateBatchCounts();
     }
 
-    isGeneratingAiRender.value = null;
-    isBatchRendering.value = false;
-
-    if (abortBatchFlag.value) {
-        alert(`Proses render dihentikan. (${successCount} ruangan berhasil dirender)`);
-    } else if (successCount > 0) {
-        alert(`Selesai! Berhasil merender ${successCount} lembar ruangan secara otomatis.`);
-    } else if (failCount > 0) {
-        alert('Terjadi kendala saat merender beberapa lembar ruangan.');
+    if (!props.captures.some(c => isRenderInFlight(c))) {
+        stopRenderPolling();
+        finalizeBatchRender();
+    } else {
+        startRenderPolling();
     }
 }
 
@@ -990,10 +1169,31 @@ onMounted(() => {
         updateToolsScrollIndicators();
     }, 100);
     window.addEventListener('resize', updateToolsScrollIndicators);
+
+    // Lanjutkan pemantauan jika ada render yang masih berjalan (mis. setelah reload).
+    if (props.isOwner) {
+        const inFlight = props.captures.filter(c => isRenderInFlight(c));
+
+        if (inFlight.length > 1) {
+            batchRender.value = {
+                ids: inFlight.map(c => c.id),
+                total: inFlight.length,
+                completed: 0,
+                failed: 0,
+                done: false,
+            };
+            updateBatchCounts();
+        }
+
+        if (inFlight.length > 0) {
+            startRenderPolling();
+        }
+    }
 });
 
 onUnmounted(() => {
     window.removeEventListener('resize', updateToolsScrollIndicators);
+    stopRenderPolling();
 });
 </script>
 
@@ -1715,19 +1915,23 @@ onUnmounted(() => {
 
         <!-- Floating Batch Progress Indicator (Hidden saat print) -->
         <div
-            v-if="isBatchRendering"
+            v-if="isBatchRendering && batchRender"
             class="no-print fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 border border-purple-500/50 shadow-2xl rounded-2xl px-5 py-3 flex items-center gap-4 text-xs backdrop-blur-md animate-in slide-in-from-bottom-5"
         >
             <Sparkles class="w-5 h-5 text-purple-400 animate-spin shrink-0" />
             <div>
                 <p class="font-bold text-white flex items-center gap-2">
-                    <span>Sedang Me-render AI Ruangan ({{ batchProgress.current }} / {{ batchProgress.total }})</span>
-                    <span class="text-purple-300 font-normal">({{ Math.round((batchProgress.current / batchProgress.total) * 100) }}%)</span>
+                    <span>Render AI: {{ batchProgress.current }} / {{ batchProgress.total }} selesai</span>
+                    <span class="text-purple-300 font-normal">({{ batchPercent }}%)</span>
                 </p>
-                <p class="text-[11px] text-slate-400 mt-0.5 truncate max-w-[200px] sm:max-w-xs">{{ batchProgress.currentName }}</p>
+                <p class="text-[11px] text-slate-400 mt-0.5 truncate max-w-[220px] sm:max-w-xs">
+                    {{ batchRender?.done ? 'Semua render selesai.' : batchProgress.currentName }}
+                    <span v-if="(batchRender?.failed || 0) > 0" class="text-red-400 font-semibold"> • {{ batchRender?.failed }} gagal</span>
+                </p>
             </div>
             <button
-                @click="abortBatchFlag = true"
+                v-if="!batchRender?.done"
+                @click="handleCancelRender(batchRender?.ids || [])"
                 class="ml-2 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-red-900/40 border border-slate-700 hover:border-red-600 text-slate-300 hover:text-red-200 transition text-[11px] font-medium"
             >
                 Hentikan
@@ -1958,15 +2162,26 @@ onUnmounted(() => {
                                 class="w-full h-full object-cover"
                             />
 
-                            <!-- Loading Overlay saat sedang di-generate -->
+                            <!-- Progress render AI dari queue -->
                             <div
-                                v-if="isGeneratingAiRender === capture.id"
+                                v-if="isRenderActive(capture)"
                                 class="no-print absolute inset-0 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center gap-2.5 text-white p-4 text-center z-20"
                             >
                                 <Sparkles class="w-8 h-8 text-orange-400 animate-spin" />
-                                <div>
-                                    <p class="text-xs font-bold text-orange-300">Sedang Me-render via Gemini AI...</p>
-                                    <p class="text-[10px] text-slate-400 mt-0.5">Memproses pencahayaan dan material arsitektur fotorealistik</p>
+                                <div class="w-full max-w-[220px]">
+                                    <p class="text-xs font-bold text-orange-300">
+                                        {{ capture.render_status === 'queued' ? 'Menunggu antrean render AI...' : 'Sedang me-render AI...' }}
+                                    </p>
+                                    <p class="text-[10px] text-slate-400 mt-0.5">
+                                        {{ capture.render_progress || 0 }}% selesai
+                                        <span v-if="(capture.render_attempts || 0) > 1"> • Percobaan {{ capture.render_attempts }}/3</span>
+                                    </p>
+                                    <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden mt-2">
+                                        <div class="h-full bg-orange-500 transition-all duration-500" :style="{ width: `${capture.render_progress || 0}%` }"></div>
+                                    </div>
+                                    <p v-if="renderQueuedTooLong(capture)" class="text-[10px] text-amber-400 mt-2">
+                                        Worker queue belum merespons. Pastikan <code>php artisan queue:work</code> berjalan.
+                                    </p>
                                 </div>
                             </div>
 
@@ -1985,6 +2200,16 @@ onUnmounted(() => {
                                     SNAPSHOT 3D
                                 </span>
 
+                                <button
+                                    v-if="isOwner && capture.render_status === 'failed'"
+                                    @click="openAiGenerateModal(capture)"
+                                    class="px-2 py-0.5 rounded text-[10px] font-bold bg-red-600 text-white hover:bg-red-500 transition flex items-center gap-1 shadow"
+                                    :title="capture.render_error || 'Render AI gagal'"
+                                >
+                                    <RefreshCw class="w-3 h-3" />
+                                    <span>Coba Lagi</span>
+                                </button>
+
                                 <!-- Tombol Ganti / Update Gambar 3D Snapshot -->
                                 <button
                                     v-if="isOwner"
@@ -1997,15 +2222,15 @@ onUnmounted(() => {
                                     <span>Update Gambar</span>
                                 </button>
 
-                                <!-- Tombol 1-Click Generate AI (Gemini) -->
+                                <!-- Tombol 1-Click Generate AI (queue) -->
                                 <button
                                     v-if="isOwner"
                                     @click="openAiGenerateModal(capture)"
-                                    :disabled="isGeneratingAiRender === capture.id"
+                                    :disabled="isRenderActive(capture)"
                                     class="px-2.5 py-1 rounded text-[10px] font-bold bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 text-white transition flex items-center gap-1 shadow backdrop-blur disabled:opacity-50"
-                                    title="Generate Render AI fotorealistik menggunakan Gemini"
+                                    title="Generate Render AI fotorealistik melalui antrean background"
                                 >
-                                    <Sparkles class="w-3 h-3" :class="isGeneratingAiRender === capture.id ? 'animate-spin' : ''" />
+                                    <Sparkles class="w-3 h-3" :class="isRenderActive(capture) ? 'animate-spin' : ''" />
                                     <span>{{ capture.ai_rendered_url ? 'Regenerate AI' : '✨ Generate AI' }}</span>
                                 </button>
 
@@ -2102,15 +2327,26 @@ onUnmounted(() => {
                                 class="w-full h-full object-cover"
                             />
 
-                            <!-- Loading Overlay saat sedang di-generate -->
+                            <!-- Progress render AI dari queue -->
                             <div
-                                v-if="isGeneratingAiRender === capture.id"
+                                v-if="isRenderActive(capture)"
                                 class="no-print absolute inset-0 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center gap-2.5 text-white p-4 text-center z-20"
                             >
                                 <Sparkles class="w-8 h-8 text-orange-400 animate-spin" />
-                                <div>
-                                    <p class="text-xs font-bold text-orange-300">Sedang Me-render via Gemini AI...</p>
-                                    <p class="text-[10px] text-slate-400 mt-0.5">Memproses pencahayaan dan material arsitektur fotorealistik</p>
+                                <div class="w-full max-w-[220px]">
+                                    <p class="text-xs font-bold text-orange-300">
+                                        {{ capture.render_status === 'queued' ? 'Menunggu antrean render AI...' : 'Sedang me-render AI...' }}
+                                    </p>
+                                    <p class="text-[10px] text-slate-400 mt-0.5">
+                                        {{ capture.render_progress || 0 }}% selesai
+                                        <span v-if="(capture.render_attempts || 0) > 1"> • Percobaan {{ capture.render_attempts }}/3</span>
+                                    </p>
+                                    <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden mt-2">
+                                        <div class="h-full bg-orange-500 transition-all duration-500" :style="{ width: `${capture.render_progress || 0}%` }"></div>
+                                    </div>
+                                    <p v-if="renderQueuedTooLong(capture)" class="text-[10px] text-amber-400 mt-2">
+                                        Worker queue belum merespons. Pastikan <code>php artisan queue:work</code> berjalan.
+                                    </p>
                                 </div>
                             </div>
 
@@ -2129,6 +2365,16 @@ onUnmounted(() => {
                                     SNAPSHOT 3D
                                 </span>
 
+                                <button
+                                    v-if="isOwner && capture.render_status === 'failed'"
+                                    @click="openAiGenerateModal(capture)"
+                                    class="px-2 py-0.5 rounded text-[10px] font-bold bg-red-600 text-white hover:bg-red-500 transition flex items-center gap-1 shadow"
+                                    :title="capture.render_error || 'Render AI gagal'"
+                                >
+                                    <RefreshCw class="w-3 h-3" />
+                                    <span>Coba Lagi</span>
+                                </button>
+
                                 <!-- Tombol Ganti / Update Gambar 3D Snapshot -->
                                 <button
                                     v-if="isOwner"
@@ -2141,15 +2387,15 @@ onUnmounted(() => {
                                     <span>Update Gambar</span>
                                 </button>
 
-                                <!-- Tombol 1-Click Generate AI (Gemini) -->
+                                <!-- Tombol 1-Click Generate AI (queue) -->
                                 <button
                                     v-if="isOwner"
                                     @click="openAiGenerateModal(capture)"
-                                    :disabled="isGeneratingAiRender === capture.id"
+                                    :disabled="isRenderActive(capture)"
                                     class="px-2.5 py-1 rounded text-[10px] font-bold bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 text-white transition flex items-center gap-1 shadow backdrop-blur disabled:opacity-50"
-                                    title="Generate Render AI fotorealistik menggunakan Gemini"
+                                    title="Generate Render AI fotorealistik melalui antrean background"
                                 >
-                                    <Sparkles class="w-3 h-3" :class="isGeneratingAiRender === capture.id ? 'animate-spin' : ''" />
+                                    <Sparkles class="w-3 h-3" :class="isRenderActive(capture) ? 'animate-spin' : ''" />
                                     <span>{{ capture.ai_rendered_url ? 'Regenerate AI' : '✨ Generate AI' }}</span>
                                 </button>
 

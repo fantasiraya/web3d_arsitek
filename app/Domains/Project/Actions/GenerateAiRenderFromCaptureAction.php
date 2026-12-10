@@ -27,7 +27,36 @@ class GenerateAiRenderFromCaptureAction
         ProjectCapture $capture,
         array $options = [],
         ?UploadedFile $uploadedReferenceImage = null,
-        ?UploadedFile $uploadedDepthMap = null
+        ?UploadedFile $uploadedDepthMap = null,
+        ?callable $onProgress = null
+    ): ProjectCapture {
+        $referenceBinary = $uploadedReferenceImage && $uploadedReferenceImage->isValid()
+            ? file_get_contents($uploadedReferenceImage->getRealPath())
+            : null;
+
+        $depthBinary = $uploadedDepthMap && $uploadedDepthMap->isValid()
+            ? file_get_contents($uploadedDepthMap->getRealPath())
+            : null;
+
+        return $this->executeWithBinaries(
+            $user,
+            $project,
+            $capture,
+            $options,
+            $referenceBinary ?: null,
+            $depthBinary ?: null,
+            $onProgress
+        );
+    }
+
+    public function executeWithBinaries(
+        User $user,
+        Project $project,
+        ProjectCapture $capture,
+        array $options = [],
+        ?string $referenceBinary = null,
+        ?string $depthBinary = null,
+        ?callable $onProgress = null
     ): ProjectCapture {
         if ($project->user_id !== $user->id) {
             abort(403, 'Hanya arsitek pemilik proyek yang dapat melakukan generate render AI.');
@@ -45,7 +74,7 @@ class GenerateAiRenderFromCaptureAction
         $model = trim((string) ($dbModel ?: config('services.image_render.model') ?: env('IMAGE_RENDER_MODEL')));
 
         if (empty($provider)) {
-            throw new RuntimeException("IMAGE_RENDER_PROVIDER di file .env belum disetel atau kosong. Silakan tentukan provider pada .env (pilihan: pollinations, gemini, atau replicate).");
+            throw new RuntimeException('IMAGE_RENDER_PROVIDER di file .env belum disetel atau kosong. Silakan tentukan provider pada .env (pilihan: pollinations, gemini, atau replicate).');
         }
 
         if (empty($model)) {
@@ -70,13 +99,13 @@ class GenerateAiRenderFromCaptureAction
         $aspectRatio = $options['aspect_ratio'] ?? '16:9';
 
         // 2. Ekstrak file biner Gambar Referensi (RGB)
-        $refBinary = $this->getImageBinary($capture, $uploadedReferenceImage);
+        $refBinary = $this->getImageBinary($capture, $referenceBinary);
         if (empty($refBinary)) {
             throw new RuntimeException('File gambar referensi 3D tidak ditemukan pada server.');
         }
 
         // 3. Ekstrak / Buat Depth Map (Peta Kedalaman Kontrol Geometri)
-        $depthMapBinary = $this->resolveDepthMapBinary($capture, $uploadedDepthMap, $refBinary);
+        $depthMapBinary = $this->resolveDepthMapBinary($capture, $depthBinary, $refBinary);
         if ($depthMapBinary) {
             $depthPath = "projects/{$project->id}/captures/depth/depth_{$capture->id}.png";
             Storage::disk('public')->put($depthPath, $depthMapBinary);
@@ -99,11 +128,15 @@ class GenerateAiRenderFromCaptureAction
             $capture->depth_map_url
         ) : null;
 
+        $this->reportProgress($onProgress, 35);
+
         // 5. Eksekusi render AI:
         // Agar geometri ruangan dan sudut kamera 100% presisi dan sama persis dengan snapshot 3D,
         // kita menggunakan engine image-guided (Flux / ControlNet) yang menerima gambar referensi dan depth map.
         $imageData = null;
         $geminiError = null;
+
+        $this->reportProgress($onProgress, 60);
 
         // 1. Jika provider GEMINI dipilih di .env
         if ($provider === 'gemini') {
@@ -112,7 +145,7 @@ class GenerateAiRenderFromCaptureAction
             } catch (\Throwable $e) {
                 $geminiError = $e->getMessage();
                 Log::warning("Gemini Image Render [{$model}] gagal: {$geminiError}.");
-                throw new RuntimeException("Gagal me-render dengan Gemini [{$model}]: {$geminiError}. Catatan: API image generation Gemini memerlukan akun berbayar Google AI Studio (Free Tier kuotanya 0). Untuk render gratis langsung tanpa kartu kredit, set di .env: IMAGE_RENDER_PROVIDER=pollinations dan IMAGE_RENDER_MODEL=flux.");
+                throw new RuntimeException("Gagal me-render dengan Gemini [{$model}]: {$geminiError}. Catatan: API image generation Gemini memerlukan akun berbayar Google AI Studio (Free Tier kuotanya 0). Untuk render gratis langsung tanpa kartu kredit, set di .env: IMAGE_RENDER_PROVIDER=pollinations dan IMAGE_RENDER_MODEL=flux.", 0, $e);
             }
         }
         // 2. Jika provider REPLICATE dipilih di .env
@@ -127,7 +160,7 @@ class GenerateAiRenderFromCaptureAction
                     $depthMapUrl
                 );
             } catch (\Throwable $e) {
-                throw new RuntimeException("Gagal me-render dengan Replicate [{$model}]: " . $e->getMessage());
+                throw new RuntimeException("Gagal me-render dengan Replicate [{$model}]: ".$e->getMessage(), 0, $e);
             }
         }
         // 3. Jika provider POLLINATIONS dipilih di .env
@@ -151,11 +184,10 @@ class GenerateAiRenderFromCaptureAction
                         $depthMapUrl
                     );
                 } catch (\Throwable $turboErr) {
-                    throw new RuntimeException("Gagal me-render dengan Pollinations [{$model}]: " . $turboErr->getMessage());
+                    throw new RuntimeException("Gagal me-render dengan Pollinations [{$model}]: ".$turboErr->getMessage(), 0, $turboErr);
                 }
             }
-        }
-        else {
+        } else {
             throw new RuntimeException("Provider AI Render '{$provider}' tidak dikenali di .env. Pilihan yang valid: pollinations | gemini | replicate.");
         }
 
@@ -163,32 +195,47 @@ class GenerateAiRenderFromCaptureAction
             throw new RuntimeException('Gagal menghasilkan gambar render AI dari server.');
         }
 
+        $this->reportProgress($onProgress, 90);
+
         // 6. Hapus file AI render lama jika ada
         if ($capture->ai_rendered_path && Storage::disk('public')->exists($capture->ai_rendered_path)) {
             Storage::disk('public')->delete($capture->ai_rendered_path);
         }
 
         // 7. Simpan file hasil generate
-        $filename = 'ai_render_' . Str::uuid() . '.jpg';
+        $filename = 'ai_render_'.Str::uuid().'.jpg';
         $path = "projects/{$project->id}/captures/ai/{$filename}";
         Storage::disk('public')->put($path, $imageData);
 
         // 8. Update model capture
         $capture->update([
             'ai_rendered_path' => $path,
-            'prompt'           => $userPrompt,
+            'prompt' => $userPrompt,
         ]);
 
         return $capture->fresh();
     }
 
-    /**
-     * Dapatkan file biner gambar 3D dari upload atau storage
-     */
-    protected function getImageBinary(ProjectCapture $capture, ?UploadedFile $uploadedFile = null): ?string
+    protected function reportProgress(?callable $onProgress, int $progress): void
     {
-        if ($uploadedFile && $uploadedFile->isValid()) {
-            return file_get_contents($uploadedFile->getRealPath());
+        if (! $onProgress) {
+            return;
+        }
+
+        try {
+            $onProgress($progress);
+        } catch (\Throwable $e) {
+            Log::warning('Gagal memperbarui progress render AI: '.$e->getMessage());
+        }
+    }
+
+    /**
+     * Dapatkan file biner gambar 3D dari binary terkirim atau storage
+     */
+    protected function getImageBinary(ProjectCapture $capture, ?string $uploadedBinary = null): ?string
+    {
+        if (! empty($uploadedBinary)) {
+            return $uploadedBinary;
         }
 
         if ($capture->file_path && Storage::disk('public')->exists($capture->file_path)) {
@@ -203,12 +250,12 @@ class GenerateAiRenderFromCaptureAction
      */
     protected function resolveDepthMapBinary(
         ProjectCapture $capture,
-        ?UploadedFile $uploadedDepthMap = null,
+        ?string $uploadedBinary = null,
         ?string $refBinary = null
     ): ?string {
-        // 1. Jika depth map diupload langsung dari browser canvas
-        if ($uploadedDepthMap && $uploadedDepthMap->isValid()) {
-            return file_get_contents($uploadedDepthMap->getRealPath());
+        // 1. Jika depth map dikirim langsung dari browser canvas
+        if (! empty($uploadedBinary)) {
+            return $uploadedBinary;
         }
 
         // 2. Jika depth map sudah pernah tersimpan di storage sebelumnya
@@ -217,7 +264,7 @@ class GenerateAiRenderFromCaptureAction
         }
 
         // 3. Generate otomatis menggunakan GD di server jika belum ada
-        if (!empty($refBinary) && extension_loaded('gd')) {
+        if (! empty($refBinary) && extension_loaded('gd')) {
             return $this->generateDepthMapFromImage($refBinary);
         }
 
@@ -245,7 +292,8 @@ class GenerateAiRenderFromCaptureAction
 
             return $output ?: null;
         } catch (\Throwable $e) {
-            Log::warning('Gagal generate depth map GD: ' . $e->getMessage());
+            Log::warning('Gagal generate depth map GD: '.$e->getMessage());
+
             return null;
         }
     }
@@ -264,9 +312,9 @@ class GenerateAiRenderFromCaptureAction
         }
 
         // Jika URL sudah publik online (bukan localhost/127.0.0.1)
-        if (!empty($existingUrl) && filter_var($existingUrl, FILTER_VALIDATE_URL)) {
+        if (! empty($existingUrl) && filter_var($existingUrl, FILTER_VALIDATE_URL)) {
             $host = parse_url($existingUrl, PHP_URL_HOST);
-            if ($host && !in_array($host, ['localhost', '127.0.0.1', '::1']) && !str_ends_with($host, '.local') && !str_ends_with($host, '.test')) {
+            if ($host && ! in_array($host, ['localhost', '127.0.0.1', '::1']) && ! str_ends_with($host, '.local') && ! str_ends_with($host, '.test')) {
                 return $existingUrl;
             }
         }
@@ -285,7 +333,7 @@ class GenerateAiRenderFromCaptureAction
                 }
             }
         } catch (\Throwable $e) {
-            Log::warning("TmpFiles upload error ({$filename}): " . $e->getMessage());
+            Log::warning("TmpFiles upload error ({$filename}): ".$e->getMessage());
         }
 
         return null;
@@ -298,8 +346,9 @@ class GenerateAiRenderFromCaptureAction
     {
         $clean = trim(preg_replace('/\s+/', ' ', $prompt));
         if (strlen($clean) > 350) {
-            return substr($clean, 0, 347) . '...';
+            return substr($clean, 0, 347).'...';
         }
+
         return $clean;
     }
 
@@ -314,8 +363,8 @@ class GenerateAiRenderFromCaptureAction
         ?string $depthMapUrl = null
     ): string {
         [$width, $height] = match ($aspectRatio) {
-            '4:3'   => [1024, 768],
-            '1:1'   => [1024, 1024],
+            '4:3' => [1024, 768],
+            '1:1' => [1024, 1024],
             default => [1280, 720], // 16:9
         };
 
@@ -325,36 +374,36 @@ class GenerateAiRenderFromCaptureAction
         $url = "https://image.pollinations.ai/prompt/{$encodedPrompt}?width={$width}&height={$height}&model={$model}&nologo=true&seed={$seed}";
 
         // Sertakan Gambar Referensi dan Depth Map (ControlNet) jika tersedia
-        if (!empty($referenceImageUrl) && !empty($depthMapUrl)) {
-            $url .= "&image=" . rawurlencode($referenceImageUrl) . "&image=" . rawurlencode($depthMapUrl);
-        } elseif (!empty($referenceImageUrl)) {
-            $url .= "&image=" . rawurlencode($referenceImageUrl);
-        } elseif (!empty($depthMapUrl)) {
-            $url .= "&image=" . rawurlencode($depthMapUrl);
+        if (! empty($referenceImageUrl) && ! empty($depthMapUrl)) {
+            $url .= '&image='.rawurlencode($referenceImageUrl).'&image='.rawurlencode($depthMapUrl);
+        } elseif (! empty($referenceImageUrl)) {
+            $url .= '&image='.rawurlencode($referenceImageUrl);
+        } elseif (! empty($depthMapUrl)) {
+            $url .= '&image='.rawurlencode($depthMapUrl);
         }
 
         $pollinationsApiKey = (string) ($this->getSetting('pollinations_api_key', config('services.pollinations.api_key') ?: env('POLLINATIONS_API_KEY')));
 
         $http = Http::timeout(60);
-        if (!empty($pollinationsApiKey)) {
+        if (! empty($pollinationsApiKey)) {
             $http = $http->withToken($pollinationsApiKey);
-            $url .= "&key=" . urlencode($pollinationsApiKey);
+            $url .= '&key='.urlencode($pollinationsApiKey);
         }
 
         $response = $http->get($url);
 
         // Jika terkena batas kecepatan tier gratis (1 gambar per 45 detik)
         if ($response->status() === 402) {
-            throw new RuntimeException("Batas kecepatan render tier publik tercapai (1 gambar per 45 detik per IP). Mohon tunggu sekitar 45 detik sebelum menekan generate kembali.");
+            throw new RuntimeException('Batas kecepatan render tier publik tercapai (1 gambar per 45 detik per IP). Mohon tunggu sekitar 45 detik sebelum menekan generate kembali.');
         }
 
         if (! $response->successful()) {
-            throw new RuntimeException("Pollinations API error (HTTP {$response->status()}): " . substr($response->body(), 0, 150));
+            throw new RuntimeException("Pollinations API error (HTTP {$response->status()}): ".substr($response->body(), 0, 150));
         }
 
         $body = $response->body();
         if (empty($body) || strlen($body) < 1000) {
-            throw new RuntimeException("Respon dari generator render Pollinations.ai tidak valid.");
+            throw new RuntimeException('Respon dari generator render Pollinations.ai tidak valid.');
         }
 
         return $body;
@@ -372,22 +421,22 @@ class GenerateAiRenderFromCaptureAction
         ?string $depthMapUrl = null
     ): string {
         if (empty($apiKey)) {
-            throw new RuntimeException("REPLICATE_API_TOKEN belum disetel di .env untuk provider Replicate.");
+            throw new RuntimeException('REPLICATE_API_TOKEN belum disetel di .env untuk provider Replicate.');
         }
 
         $modelName = $model ?: 'black-forest-labs/flux-schnell';
 
         $inputPayload = [
-            'prompt'        => $prompt,
-            'aspect_ratio'  => $aspectRatio,
+            'prompt' => $prompt,
+            'aspect_ratio' => $aspectRatio,
             'output_format' => 'jpg',
         ];
 
-        if (!empty($referenceImageUrl)) {
+        if (! empty($referenceImageUrl)) {
             $inputPayload['image'] = $referenceImageUrl;
         }
 
-        if (!empty($depthMapUrl)) {
+        if (! empty($depthMapUrl)) {
             $inputPayload['depth_map'] = $depthMapUrl;
         }
 
@@ -398,7 +447,7 @@ class GenerateAiRenderFromCaptureAction
             ]);
 
         if (! $response->successful()) {
-            throw new RuntimeException("Replicate API error: " . ($response->json('detail') ?? $response->body()));
+            throw new RuntimeException('Replicate API error: '.($response->json('detail') ?? $response->body()));
         }
 
         $prediction = $response->json();
@@ -417,10 +466,10 @@ class GenerateAiRenderFromCaptureAction
             $maxAttempts--;
         }
 
-        if ($status === 'succeeded' && !empty($prediction['output'])) {
+        if ($status === 'succeeded' && ! empty($prediction['output'])) {
             $imageUrl = is_array($prediction['output']) ? $prediction['output'][0] : $prediction['output'];
             $imageContent = Http::timeout(45)->get($imageUrl)->body();
-            if (!empty($imageContent)) {
+            if (! empty($imageContent)) {
                 return $imageContent;
             }
         }
@@ -454,25 +503,25 @@ class GenerateAiRenderFromCaptureAction
         $modelsToTry[] = 'gemini-3-pro-image';
 
         $models = array_unique(array_filter($modelsToTry));
-        
+
         $primaryException = null;
         $lastException = null;
 
         // Siapkan parts untuk multimodal (sertakan gambar referensi RGB & Depth Map jika ada)
         $multimodalParts = [];
-        if (!empty($refBinary)) {
+        if (! empty($refBinary)) {
             $multimodalParts[] = [
                 'inlineData' => [
                     'mimeType' => 'image/jpeg',
-                    'data'     => base64_encode($refBinary),
+                    'data' => base64_encode($refBinary),
                 ],
             ];
         }
-        if (!empty($depthMapBinary)) {
+        if (! empty($depthMapBinary)) {
             $multimodalParts[] = [
                 'inlineData' => [
                     'mimeType' => 'image/png',
-                    'data'     => base64_encode($depthMapBinary),
+                    'data' => base64_encode($depthMapBinary),
                 ],
             ];
         }
@@ -504,7 +553,7 @@ class GenerateAiRenderFromCaptureAction
                         $parts = $candidate['content']['parts'] ?? [];
                         foreach ($parts as $part) {
                             $inlineData = $part['inlineData'] ?? $part['inline_data'] ?? null;
-                            if (!empty($inlineData['data'])) {
+                            if (! empty($inlineData['data'])) {
                                 $binary = base64_decode($inlineData['data']);
                                 if ($binary !== false) {
                                     return $binary;
@@ -519,6 +568,7 @@ class GenerateAiRenderFromCaptureAction
                         if ($model === $cleanRequested) {
                             $primaryException = $lastException;
                         }
+
                         continue;
                     }
                 } else {
@@ -569,12 +619,13 @@ class GenerateAiRenderFromCaptureAction
     {
         try {
             $val = $this->settingsRepo?->get($key);
-            if (!empty($val)) {
+            if (! empty($val)) {
                 return $val;
             }
         } catch (\Throwable) {
             // ignore
         }
+
         return $default;
     }
 }

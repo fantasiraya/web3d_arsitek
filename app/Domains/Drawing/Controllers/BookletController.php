@@ -110,6 +110,10 @@ class BookletController extends Controller
 
         $captures = $capturesQuery->get();
 
+        if (! $isOwner) {
+            $captures->makeHidden(['render_error', 'render_inputs_path']);
+        }
+
         // Ambil dokumen RAB untuk lampiran opsional
         $rabQuery = RabDocument::where('project_id', $project->id)
             ->with(['items' => function ($q) {
@@ -125,22 +129,21 @@ class BookletController extends Controller
         $architect = $project->user;
 
         return Inertia::render('Drawing/Booklet', [
-            'project'         => $project,
-            'planSheet'       => $planSheet,
-            'planSheets'      => $planSheets,
-            'captures'        => $captures,
-            'rabDocuments'    => $rabDocuments,
-            'isOwner'         => $isOwner,
+            'project' => $project,
+            'planSheet' => $planSheet,
+            'planSheets' => $planSheets,
+            'captures' => $captures,
+            'rabDocuments' => $rabDocuments,
+            'isOwner' => $isOwner,
             'selectedSheetId' => $selectedSheetId,
-            'architect'       => [
-                'name'         => $architect?->name ?? 'Arsitek',
+            'architect' => [
+                'name' => $architect?->name ?? 'Arsitek',
                 'company_name' => $architect?->company_name ?? 'STUDIO ARSITEK',
                 'company_type' => $architect?->company_type ?? 'Studio',
-                'phone'        => $architect?->phone ?? '',
-                'city_name'    => $architect?->city_name ?? '',
-                'avatar'       => $architect?->avatar,
+                'phone' => $architect?->phone ?? '',
+                'city_name' => $architect?->city_name ?? '',
+                'avatar' => $architect?->avatar,
             ],
         ]);
     }
 }
-

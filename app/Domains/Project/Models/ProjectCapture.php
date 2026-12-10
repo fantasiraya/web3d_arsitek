@@ -3,6 +3,8 @@
 namespace App\Domains\Project\Models;
 
 use App\Domains\Auth\Models\User;
+use App\Domains\Drawing\Models\DrawingElement;
+use App\Domains\Drawing\Models\DrawingSheet;
 use Database\Factories\ProjectCaptureFactory;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -30,12 +32,31 @@ use Illuminate\Support\Facades\Storage;
  * @property string|null $prompt
  * @property string|null $description
  * @property int $sort_order
+ * @property string|null $render_status
+ * @property int $render_progress
+ * @property string|null $render_error
+ * @property int $render_attempts
+ * @property Carbon|null $render_started_at
+ * @property Carbon|null $render_finished_at
+ * @property string|null $render_inputs_path
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  */
 class ProjectCapture extends Model
 {
     use HasFactory, HasUuids;
+
+    public const RENDER_QUEUED = 'queued';
+
+    public const RENDER_PROCESSING = 'processing';
+
+    public const RENDER_COMPLETED = 'completed';
+
+    public const RENDER_FAILED = 'failed';
+
+    public const RENDER_CANCELLED = 'cancelled';
+
+    public const RENDER_STALE_AFTER_SECONDS = 600;
 
     protected $table = 'project_captures';
 
@@ -60,16 +81,27 @@ class ProjectCapture extends Model
         'prompt',
         'description',
         'sort_order',
+        'render_status',
+        'render_progress',
+        'render_error',
+        'render_attempts',
+        'render_started_at',
+        'render_finished_at',
+        'render_inputs_path',
     ];
 
     protected function casts(): array
     {
         return [
-            'file_size_bytes'       => 'integer',
-            'width'                 => 'integer',
-            'height'                => 'integer',
+            'file_size_bytes' => 'integer',
+            'width' => 'integer',
+            'height' => 'integer',
             'is_visible_to_clients' => 'boolean',
-            'sort_order'            => 'integer',
+            'sort_order' => 'integer',
+            'render_progress' => 'integer',
+            'render_attempts' => 'integer',
+            'render_started_at' => 'datetime',
+            'render_finished_at' => 'datetime',
         ];
     }
 
@@ -90,7 +122,7 @@ class ProjectCapture extends Model
             return $this->file_path;
         }
 
-        return '/storage/' . ltrim($this->file_path, '/');
+        return '/storage/'.ltrim($this->file_path, '/');
     }
 
     public function getDepthMapUrlAttribute(): ?string
@@ -103,7 +135,7 @@ class ProjectCapture extends Model
             return $this->depth_map_path;
         }
 
-        return '/storage/' . ltrim($this->depth_map_path, '/');
+        return '/storage/'.ltrim($this->depth_map_path, '/');
     }
 
     public function getKeyPlanImageUrlAttribute(): ?string
@@ -116,7 +148,7 @@ class ProjectCapture extends Model
             return $this->key_plan_image_path;
         }
 
-        return '/storage/' . ltrim($this->key_plan_image_path, '/');
+        return '/storage/'.ltrim($this->key_plan_image_path, '/');
     }
 
     public function getAiRenderedUrlAttribute(): ?string
@@ -129,7 +161,7 @@ class ProjectCapture extends Model
             return $this->ai_rendered_path;
         }
 
-        return '/storage/' . ltrim($this->ai_rendered_path, '/');
+        return '/storage/'.ltrim($this->ai_rendered_path, '/');
     }
 
     public function project(): BelongsTo
@@ -139,18 +171,40 @@ class ProjectCapture extends Model
 
     public function drawingSheet(): BelongsTo
     {
-        return $this->belongsTo(\App\Domains\Drawing\Models\DrawingSheet::class, 'drawing_sheet_id');
+        return $this->belongsTo(DrawingSheet::class, 'drawing_sheet_id');
     }
 
     public function roomElement(): BelongsTo
     {
-        return $this->belongsTo(\App\Domains\Drawing\Models\DrawingElement::class, 'room_element_id');
+        return $this->belongsTo(DrawingElement::class, 'room_element_id');
     }
-
 
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class, 'user_id');
+    }
+
+    public function isRenderInFlight(): bool
+    {
+        return in_array($this->render_status, [self::RENDER_QUEUED, self::RENDER_PROCESSING], true);
+    }
+
+    public function markRenderStaleIfAbandoned(): void
+    {
+        if (! $this->isRenderInFlight() || ! $this->updated_at) {
+            return;
+        }
+
+        if ($this->updated_at->gt(now()->subSeconds(self::RENDER_STALE_AFTER_SECONDS))) {
+            return;
+        }
+
+        $this->forceFill([
+            'render_status' => self::RENDER_FAILED,
+            'render_progress' => 0,
+            'render_error' => 'Worker queue tidak merespons. Render dihentikan otomatis, silakan coba lagi.',
+            'render_finished_at' => now(),
+        ])->saveQuietly();
     }
 
     protected static function booted(): void
@@ -176,4 +230,3 @@ class ProjectCapture extends Model
         return ProjectCaptureFactory::new();
     }
 }
-
